@@ -228,23 +228,32 @@ def _build_page_table(
     page_size: int,
     batch: int,
 ) -> torch.Tensor:
-    """Flat kv_indices → page_table [batch, max_pages_per_seq]."""
-    kv_lens = kv_segment_lens.tolist()
-    pages_per_batch = [(int(kl) + page_size - 1) // page_size for kl in kv_lens]
-    max_pages = max(pages_per_batch)
-    total = batch * max_pages
-    buf = torch.zeros(total + 4, dtype=torch.int32, device=kv_indices.device)
-    shift = ((-buf.data_ptr()) % 16) // 4
-    page_table = buf[shift : shift + total].view(batch, max_pages)
+    """Flat kv_indices → page_table [batch, max_pages_per_seq].
+
+    Each request's pages are a contiguous run of kv_indices, so the padded table
+    is ``kv_indices[start[b] + col]`` masked to the request's page count. Built
+    as one gather: filling it row by row costs a device-to-device copy per
+    request per call, which dominates host time once the batch is wide.
+    """
+    lens = kv_segment_lens if kv_segment_lens.device.type == "cpu" else kv_segment_lens.cpu()
+    pages = (lens.to(torch.int64) + (page_size - 1)) // page_size
+    max_pages = int(pages.max())
+    starts = torch.cumsum(pages, 0) - pages
+    # Both row descriptors travel in a single host-to-device copy.
+    meta = torch.stack((pages, starts)).to(kv_indices.device, non_blocking=True)
+    pages_dev = meta[0].unsqueeze(1)
+    starts_dev = meta[1].unsqueeze(1)
+
+    col = torch.arange(max_pages, device=kv_indices.device, dtype=torch.int64).unsqueeze(0)
+    mask = col < pages_dev
+    # Padded columns run past the end of a request's run, so clamp the gather
+    # index into range and zero them afterwards.
+    src = (starts_dev + col).clamp_(max=max(kv_indices.numel() - 1, 0))
+    page_table = kv_indices.index_select(0, src.reshape(-1)).to(torch.int32)
+    page_table = page_table.view(batch, max_pages).masked_fill_(~mask, 0)
     assert page_table.data_ptr() % 16 == 0, (
-        f"_build_page_table failed to align: buf=0x{buf.data_ptr():x} "
-        f"shift={shift} page_table=0x{page_table.data_ptr():x}"
+        f"_build_page_table failed to align: page_table=0x{page_table.data_ptr():x}"
     )
-    offset = 0
-    for b in range(batch):
-        n = pages_per_batch[b]
-        page_table[b, :n] = kv_indices[offset : offset + n].to(torch.int32)
-        offset += n
     return page_table
 
 
