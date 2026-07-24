@@ -1154,27 +1154,30 @@ def fmha_sm100(
             prefill_qo_offset = None
 
         # ---- Run kernels ----
+        # The halves own disjoint row ranges of the output, so give each one its
+        # slice of the caller's buffer and skip concatenating them afterwards.
+        decode_out_buf = out[:decode_nnz] if out is not None else None
+        prefill_out_buf = out[decode_nnz:] if out is not None else None
         decode_out, decode_ms = _fmha_sm100(
             q_decode, k_decode, v_decode, decode,
-            out=None, max_score=None,
+            out=decode_out_buf, max_score=None,
             kv_indices=decode_kv_indices, kv_block_indexes=decode_block_idx,
             q_offset_override=decode_qo_offset,
             **kwargs)
         prefill_out, prefill_ms = _fmha_sm100(
             q_prefill, k_prefill, v_prefill, prefill,
-            out=None, max_score=None,
+            out=prefill_out_buf, max_score=None,
             kv_indices=prefill_kv_indices, kv_block_indexes=prefill_block_idx,
             q_offset_override=prefill_qo_offset,
             **kwargs)
 
         # ---- Merge out ----
-        if decode_out is not None and prefill_out is not None:
-            combined_out = torch.cat([decode_out, prefill_out], dim=0)
-        else:
+        if decode_out is None or prefill_out is None:
             combined_out = None
-        
-        if out is not None and combined_out is not None:
-            out.copy_(combined_out)
+        elif out is not None:
+            combined_out = out
+        else:
+            combined_out = torch.cat([decode_out, prefill_out], dim=0)
 
         # ---- Merge max_score ----
         if decode_ms is not None and prefill_ms is not None:
