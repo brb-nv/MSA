@@ -975,9 +975,10 @@ def fmha_sm100_plan(
         ``kv_segment_lens - qo_segment_lens`` for bottom-right causal masking.
         A tensor must have shape ``[batch_size]``.
     split_prefill_decode : bool, optional
-        If True, a mixed batch ordered as decode requests followed by prefill
-        requests is split into two sub-plans.  The original order must already
-        group short decode sequences before long prefill sequences.
+        If True, a mixed batch is split into two sub-plans at the prefill/decode
+        boundary.  The prefill requests must already be grouped contiguously at
+        one end of the batch; either order works.  Interleaved prefill and
+        decode requests are planned as a single batch.
     **kwargs
         Planner options forwarded to ``_fmha_sm100_plan``.  Common options are
         ``num_kv_heads``, ``num_kv_splits``, ``page_size``,
@@ -987,8 +988,11 @@ def fmha_sm100_plan(
     Returns
     -------
     tuple
-        ``(has_mixed_prefill, split, batch_size, decode_plan, prefill_plan)``.
-        Pass this tuple unchanged as ``plan_info`` to ``fmha_sm100``.
+        ``(has_mixed_prefill, split, batch_size, first_plan, second_plan)``,
+        where ``first_plan`` covers rows ``[0, split)`` and ``second_plan``
+        covers rows ``[split, batch_size)``.  Which of the two is the prefill
+        half depends on the batch order.  Pass this tuple unchanged as
+        ``plan_info`` to ``fmha_sm100``.
     """
 
     # assert qo_segment_lens.device.type == 'cpu' \
@@ -1002,15 +1006,29 @@ def fmha_sm100_plan(
     
     batch_size = qo_segment_lens.shape[0]
     has_mixed_prefill = False
+    split = 0
     with torch.cuda.nvtx.range("fmha_sm100.run.split_host_sync"):
         qmax = qo_segment_lens.max().item()
         sparse = kwargs.get("kv_block_num", -1) > 0
         split_threshold = _prefill_qlen_threshold(sparse)
         if split_prefill_decode and qmax > split_threshold:
-            split = (qo_segment_lens > split_threshold).nonzero(as_tuple=False)[0, 0].item()
-            has_mixed_prefill = split > 0
+            # The prefill rows have to be one contiguous group for the batch to
+            # split into two runs, but they may sit at either end: callers that
+            # order context requests first are as common as decode-first ones.
+            is_prefill = qo_segment_lens > split_threshold
+            num_prefill = int(is_prefill.sum())
+            if 0 < num_prefill < batch_size:
+                if bool(is_prefill[:num_prefill].all()):
+                    split = num_prefill
+                    has_mixed_prefill = True
+                elif bool(is_prefill[batch_size - num_prefill:].all()):
+                    split = batch_size - num_prefill
+                    has_mixed_prefill = True
     if has_mixed_prefill:
         # print(f"Split into 2 parts at index {split}")
+        # The decode/prefill names describe the decode-first case. Each half is
+        # really just the rows before or after the split, and _fmha_sm100_plan
+        # selects the kernel from the lengths it is handed.
         decode_qo_segment_lens = qo_segment_lens[:split]
         decode_kv_segment_lens = kv_segment_lens[:split]
         decode_qo_offset = qo_offset[:split]
@@ -1091,7 +1109,10 @@ def fmha_sm100(
     if not has_mixed_prefill:
         return _fmha_sm100(q, k, v, decode, out=out, max_score=max_score, kv_indices=kv_indices,kv_block_indexes=kv_block_indexes, q_offset_override=q_offset_override, **kwargs)
     else:
-
+        # As in the planner, decode/prefill name the halves before and after the
+        # split rather than the kernel each one runs. Every boundary below is
+        # derived from the first sub-plan's own offsets, so this holds for a
+        # context-first batch too.
         decode_pack = decode.get("pack_factor", 1)
         decode_nnz = decode["qo_segment_offsets"][-1].item() // decode_pack
         is_paged = kv_indices is not None
