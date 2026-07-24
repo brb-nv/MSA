@@ -32,6 +32,27 @@ from src.sm100.prepare_scheduler import SPARSE_SCHEDULE_MODEL
 from src.common.aot_cache import _key_to_path
 
 
+# --- TEMPORARY: landing checks for the downstream sparse-fmha changes ---------
+# Run with MSA_PATCH_DEBUG=1 to confirm the reworked paths are the ones taken.
+# Each distinct signature prints once, so a short run stays readable. Revert
+# this block, and the call sites that use it, before measuring performance.
+_PATCH_DEBUG = os.environ.get("MSA_PATCH_DEBUG", "0") not in ("", "0", "false", "False")
+_PATCH_DEBUG_SEEN = set()
+
+
+def _patch_debug_once(key, message: str) -> None:
+    if not _PATCH_DEBUG or key in _PATCH_DEBUG_SEEN:
+        return
+    _PATCH_DEBUG_SEEN.add(key)
+    rank = (
+        os.environ.get("RANK")
+        or os.environ.get("LOCAL_RANK")
+        or os.environ.get("SLURM_PROCID")
+        or "0"
+    )
+    print(f"[msa-patch][rank {rank}][pid {os.getpid()}] {message}", flush=True)
+
+
 def _compute_aot_kernel_paths(head_dim, n_block_size, qhead_per_kv, topk,
                               causal,
                               dtype=torch.bfloat16, partial_dtype=torch.float32):
@@ -254,6 +275,14 @@ def _build_page_table(
     assert page_table.data_ptr() % 16 == 0, (
         f"_build_page_table failed to align: page_table=0x{page_table.data_ptr():x}"
     )
+    if _PATCH_DEBUG:
+        # batch == 1 means the plan split and only the context rows reached
+        # here; a wide batch means the whole batch is still on the sparse path.
+        _patch_debug_once(
+            ("page_table", lens.device.type, batch == 1),
+            f"page table gathered in one shot: batch={batch} max_pages={max_pages} "
+            f"kv_lens on {lens.device.type} kv_indices={tuple(kv_indices.shape)}",
+        )
     return page_table
 
 
@@ -404,6 +433,20 @@ def sparse_fmha(
         and tuple(out.shape) == tuple(q.shape)
         and out.is_contiguous()
     )
+    if _PATCH_DEBUG:
+        _patch_debug_once(
+            ("sparse_fmha.out", out is None, write_in_place),
+            "sparse fmha output "
+            + (
+                "allocated, no caller buffer"
+                if out is None
+                else "written in place"
+                if write_in_place
+                else "copied back: out "
+                f"dtype={out.dtype} device={out.device} shape={tuple(out.shape)} "
+                f"contiguous={out.is_contiguous()} vs q {tuple(q.shape)} on {q.device}"
+            ),
+        )
     with torch.cuda.nvtx.range("fmha_sm100.sparse_run.launch"):
         result = sparse_atten_func(
             q, k, v,

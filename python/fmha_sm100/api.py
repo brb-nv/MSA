@@ -20,7 +20,12 @@ import numpy as np
 import torch
 
 from .jit import _dlpack_dtype_code, _PACK_FACTORS, get_fmha_variant, get_reduction_module, get_plan_fn, get_sparse_topk_module
-from .sparse_fmha_adapter import sparse_fmha, sparse_fmha_plan
+from .sparse_fmha_adapter import (
+    sparse_fmha,
+    sparse_fmha_plan,
+    _PATCH_DEBUG,
+    _patch_debug_once,
+)
 
 
 _np_staging = np.empty(4096 * 1024, dtype=np.int32)
@@ -767,6 +772,13 @@ def _fmha_sm100(
     check_input_valid: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
 
+    if _PATCH_DEBUG:
+        _patch_debug_once(
+            ("run.route", bool(plan_info["MM-SA-Nv"])),
+            "fmha route: "
+            + ("sparse varlen" if plan_info["MM-SA-Nv"] else "internal paged")
+            + f", rows={int(q.shape[0])}",
+        )
     if plan_info["MM-SA-Nv"]:
         return sparse_fmha(q=q, k=k, v=v, plan_info=plan_info, out=out, max_score=max_score, 
                 sm_scale=sm_scale, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, o_scale=o_scale,
@@ -1024,6 +1036,19 @@ def fmha_sm100_plan(
                 elif bool(is_prefill[batch_size - num_prefill:].all()):
                     split = batch_size - num_prefill
                     has_mixed_prefill = True
+            if _PATCH_DEBUG:
+                if has_mixed_prefill:
+                    order = "prefill-first" if bool(is_prefill[0]) else "decode-first"
+                elif num_prefill == batch_size:
+                    order = "all prefill, one plan"
+                else:
+                    order = "interleaved, one plan"
+                _patch_debug_once(
+                    ("plan.split", order),
+                    f"mixed-batch plan: {order}, split={split} batch={batch_size} "
+                    f"prefill_rows={num_prefill} qmax={qmax} "
+                    f"threshold={split_threshold} sparse={sparse}",
+                )
     if has_mixed_prefill:
         # print(f"Split into 2 parts at index {split}")
         # The decode/prefill names describe the decode-first case. Each half is
@@ -1152,6 +1177,14 @@ def fmha_sm100(
         else:
             decode_qo_offset = None
             prefill_qo_offset = None
+
+        if _PATCH_DEBUG:
+            _patch_debug_once(
+                ("run.mixed", out is not None, is_paged),
+                f"mixed run: rows {decode_nnz} + {nnz_qo - decode_nnz} of {nnz_qo}, "
+                f"pages before split={kv_page_split if is_paged else 'dense'}, "
+                + ("out sliced per half" if out is not None else "out allocated"),
+            )
 
         # ---- Run kernels ----
         # The halves own disjoint row ranges of the output, so give each one its
