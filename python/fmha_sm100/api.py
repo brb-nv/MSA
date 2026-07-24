@@ -888,33 +888,35 @@ def _fmha_sm100(
 
     variant_page_size = (k.shape[2] if is_paged else -1)
 
-    variant_module = get_fmha_variant(
-        dtype_code, qo_tile_size, (max_qo_len <= 64),
-        sparse_mode, variant_page_size, use_split_kv, pack_factor)
+    with torch.cuda.nvtx.range("fmha_sm100.run.get_variant"):
+        variant_module = get_fmha_variant(
+            dtype_code, qo_tile_size, (max_qo_len <= 64),
+            sparse_mode, variant_page_size, use_split_kv, pack_factor)
 
-    variant_module.run(
-        workspace_buffer,
-        q, k, v,
-        qo_segment_lens, kv_segment_lens,
-        qo_segment_offsets, kv_segment_offsets,
-        packed_work_range, packed_work_info,
-        out,
-        sm_scale, q_scale, k_scale, v_scale, o_scale,
-        max_qo_len,
-        qo_offset,
-        num_kv_splits,
-        kv_tile_begin_indices, kv_tile_end_indices, kv_split_indices,
-        workspace_o, workspace_lse,
-        num_kv_splits_per_row,
-        qo_tile_size,
-        kv_indices, kv_page_indptr,
-        max_score,
-        max_k_tiles,
-        kv_block_indexes,
-        pack_factor,
-        bool(qo_len_uniform),
-        torch.cuda.current_stream().cuda_stream,
-    )
+    with torch.cuda.nvtx.range("fmha_sm100.run.launch"):
+        variant_module.run(
+            workspace_buffer,
+            q, k, v,
+            qo_segment_lens, kv_segment_lens,
+            qo_segment_offsets, kv_segment_offsets,
+            packed_work_range, packed_work_info,
+            out,
+            sm_scale, q_scale, k_scale, v_scale, o_scale,
+            max_qo_len,
+            qo_offset,
+            num_kv_splits,
+            kv_tile_begin_indices, kv_tile_end_indices, kv_split_indices,
+            workspace_o, workspace_lse,
+            num_kv_splits_per_row,
+            qo_tile_size,
+            kv_indices, kv_page_indptr,
+            max_score,
+            max_k_tiles,
+            kv_block_indexes,
+            pack_factor,
+            bool(qo_len_uniform),
+            torch.cuda.current_stream().cuda_stream,
+        )
 
     # Split-KV reduction
     if use_split_kv and out is not None:
@@ -1000,12 +1002,13 @@ def fmha_sm100_plan(
     
     batch_size = qo_segment_lens.shape[0]
     has_mixed_prefill = False
-    qmax = qo_segment_lens.max().item()
-    sparse = kwargs.get("kv_block_num", -1) > 0
-    split_threshold = _prefill_qlen_threshold(sparse)
-    if split_prefill_decode and qmax > split_threshold:
-        split = (qo_segment_lens > split_threshold).nonzero(as_tuple=False)[0, 0].item()
-        has_mixed_prefill = split > 0
+    with torch.cuda.nvtx.range("fmha_sm100.run.split_host_sync"):
+        qmax = qo_segment_lens.max().item()
+        sparse = kwargs.get("kv_block_num", -1) > 0
+        split_threshold = _prefill_qlen_threshold(sparse)
+        if split_prefill_decode and qmax > split_threshold:
+            split = (qo_segment_lens > split_threshold).nonzero(as_tuple=False)[0, 0].item()
+            has_mixed_prefill = split > 0
     if has_mixed_prefill:
         # print(f"Split into 2 parts at index {split}")
         decode_qo_segment_lens = qo_segment_lens[:split]

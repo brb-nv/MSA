@@ -61,6 +61,43 @@ DECODE_DIM = 128
 DECODE_KV_TOKEN_SWEEP = tuple(2**exp for exp in range(3, 21))
 
 
+def test_prepare_paged_hnd_input_keeps_aligned_outer_page_stride() -> None:
+    pages, roles, heads, page_size, head_dim = 5, 3, 2, 128, 128
+    pool = torch.empty(
+        pages,
+        roles,
+        heads,
+        page_size,
+        head_dim,
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    view = pool[:, 1]
+
+    assert not view.is_contiguous()
+    prepared = sparse_interface._prepare_paged_hnd_input(view, page_size)
+    assert prepared.data_ptr() == view.data_ptr()
+    assert prepared.stride() == view.stride()
+
+
+def test_prepare_paged_hnd_input_materializes_unpacked_tokens() -> None:
+    pages, heads, page_size, head_dim = 5, 2, 128, 128
+    storage = torch.empty(
+        pages,
+        heads,
+        page_size * 2,
+        head_dim,
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    view = storage[:, :, ::2, :]
+
+    prepared = sparse_interface._prepare_paged_hnd_input(view, page_size)
+    assert prepared.is_contiguous()
+    assert prepared.data_ptr() != view.data_ptr()
+    torch.testing.assert_close(prepared, view, rtol=0, atol=0)
+
+
 @contextmanager
 def _nvtx_range(message: str):
     torch.cuda.nvtx.range_push(message)
@@ -1785,6 +1822,74 @@ def test_sparse_page_atten(
     )
 
     _assert_forward_close(out, out_ref, out_pt.float(), lse, lse_ref)
+
+
+def test_sparse_page_atten_strided_outer_page_matches_packed() -> None:
+    inputs = _build_paged_inputs(
+        batch=1,
+        seqlen_q=2048,
+        seqlen_kv=2048,
+        head_kv=2,
+        qhead_per_kv=16,
+        dim=128,
+        topk=16,
+        blk_kv=128,
+        causal=True,
+        page_size=128,
+        seqused_trim=0,
+        dtype=torch.float8_e4m3fn,
+    )
+    k_packed = inputs["k_paged"].detach().clone()
+    v_packed = inputs["v_paged"].detach().clone()
+    pool = torch.empty(
+        k_packed.shape[0],
+        4,
+        *k_packed.shape[1:],
+        dtype=k_packed.dtype,
+        device=k_packed.device,
+    )
+    k_strided = pool[:, 1]
+    v_strided = pool[:, 3]
+    k_strided.copy_(k_packed)
+    v_strided.copy_(v_packed)
+
+    assert not k_strided.is_contiguous()
+    assert not v_strided.is_contiguous()
+    assert (
+        sparse_interface._prepare_paged_hnd_input(k_strided, inputs["blk_kv"]).data_ptr()
+        == k_strided.data_ptr()
+    )
+    assert (
+        sparse_interface._prepare_paged_hnd_input(v_strided, inputs["blk_kv"]).data_ptr()
+        == v_strided.data_ptr()
+    )
+
+    def run(k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return sparse_atten_func(
+            inputs["q"],
+            k,
+            v,
+            inputs["k2q_row_ptr"],
+            inputs["k2q_q_indices"],
+            16,
+            blk_kv=inputs["blk_kv"],
+            causal=True,
+            softmax_scale=inputs["softmax_scale"],
+            return_softmax_lse=True,
+            cu_seqlens_q=inputs["cu_seqlens_q"],
+            cu_seqlens_k=inputs["cu_seqlens_k"],
+            max_seqlen_q=inputs["max_seqlen_q"],
+            max_seqlen_k=inputs["max_seqlen_k"],
+            page_table=inputs["page_table"],
+            seqused_k=inputs["seqused_k"],
+            schedule=inputs["schedule"],
+        )
+
+    packed_out, packed_lse = run(k_packed, v_packed)
+    strided_out, strided_lse = run(k_strided, v_strided)
+    torch.testing.assert_close(strided_out, packed_out, rtol=0, atol=0)
+    torch.testing.assert_close(strided_lse, packed_lse, rtol=0, atol=0)
+
 
 @pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("causal", [True])

@@ -341,9 +341,10 @@ def sparse_fmha(
     else:
         seqused_k = plan_info["seqused_k"]
 
-    q2k = _convert_kv_block_indexes_to_q2k(
-        kv_block_indexes, num_kv_heads, num_qo_heads, qhead_per_kv,
-    )
+    with torch.cuda.nvtx.range("fmha_sm100.sparse_run.q2k_convert"):
+        q2k = _convert_kv_block_indexes_to_q2k(
+            kv_block_indexes, num_kv_heads, num_qo_heads, qhead_per_kv,
+        )
 
     is_paged = page_size > 0 and k.ndim == 4
 
@@ -351,54 +352,57 @@ def sparse_fmha(
     if is_paged:
 
         if kv_indices is not None:
-            page_table = _build_page_table(
-                kv_indices, kv_segment_lens, page_size, batch,
-            )
+            with torch.cuda.nvtx.range("fmha_sm100.sparse_run.page_table"):
+                page_table = _build_page_table(
+                    kv_indices, kv_segment_lens, page_size, batch,
+                )
 
     # build_k2q_csr(return_schedule=True) builds schedule using hardware SM count internally
     # (build_k2q_csr_native.cu), which ignores usable_SM_count. When SM-limited, skip its
     # schedule and let prepare_scheduler build one that respects usable_SM_count.
-    if usable_SM_count > 0:
-        k2q_row_ptr, k2q_q_indices = build_k2q_csr(
-            q2k, cu_seqlens_q, cu_seqlens_k, blk_kv,
-            total_k=total_k,
-            max_seqlen_k=max_seqlen_k,
-            max_seqlen_q=max_seqlen_q,
-            total_rows=total_rows,
-            qhead_per_kv=qhead_per_kv,
-            return_schedule=False,
-        )
-        schedule = None
-    else:
-        k2q_row_ptr, k2q_q_indices, schedule = build_k2q_csr(
-            q2k, cu_seqlens_q, cu_seqlens_k, blk_kv,
-            total_k=total_k,
-            max_seqlen_k=max_seqlen_k,
-            max_seqlen_q=max_seqlen_q,
-            total_rows=total_rows,
-            qhead_per_kv=qhead_per_kv,
-            return_schedule=True,
-        )
+    with torch.cuda.nvtx.range("fmha_sm100.sparse_run.build_k2q_csr"):
+        if usable_SM_count > 0:
+            k2q_row_ptr, k2q_q_indices = build_k2q_csr(
+                q2k, cu_seqlens_q, cu_seqlens_k, blk_kv,
+                total_k=total_k,
+                max_seqlen_k=max_seqlen_k,
+                max_seqlen_q=max_seqlen_q,
+                total_rows=total_rows,
+                qhead_per_kv=qhead_per_kv,
+                return_schedule=False,
+            )
+            schedule = None
+        else:
+            k2q_row_ptr, k2q_q_indices, schedule = build_k2q_csr(
+                q2k, cu_seqlens_q, cu_seqlens_k, blk_kv,
+                total_k=total_k,
+                max_seqlen_k=max_seqlen_k,
+                max_seqlen_q=max_seqlen_q,
+                total_rows=total_rows,
+                qhead_per_kv=qhead_per_kv,
+                return_schedule=True,
+            )
 
     softmax_scale = sm_scale if sm_scale is not None else q.shape[-1] ** -0.5
 
     # print(q.shape, k.shape)
-    result = sparse_atten_func(
-        q, k, v,
-        k2q_row_ptr, k2q_q_indices, topk,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        blk_kv=blk_kv,
-        causal=causal,
-        softmax_scale=softmax_scale,
-        return_softmax_lse=False,
-        page_table=page_table,
-        seqused_k=seqused_k,
-        schedule=schedule,
-        usable_SM_count=usable_SM_count,
-    )
+    with torch.cuda.nvtx.range("fmha_sm100.sparse_run.launch"):
+        result = sparse_atten_func(
+            q, k, v,
+            k2q_row_ptr, k2q_q_indices, topk,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            blk_kv=blk_kv,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            return_softmax_lse=False,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            schedule=schedule,
+            usable_SM_count=usable_SM_count,
+        )
 
     if out is not None:
         out.copy_(result)

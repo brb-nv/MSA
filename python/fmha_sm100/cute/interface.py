@@ -136,6 +136,32 @@ def _prepare_paged_kv_for_tma(k, v, blk_kv: int):
     return k, v
 
 
+def _prepare_paged_hnd_input(tensor: torch.Tensor, blk_kv: int) -> torch.Tensor:
+    """Keep TMA-compatible paged HND views strided across physical pages.
+
+    The sparse prefill kernel imports the runtime tensor strides through
+    DLPack. It requires each ``[page_size, head_dim]`` head plane to be packed,
+    but the outer physical-page stride may include other coalesced cache roles.
+    Materialize every other layout to preserve the public API's old contract.
+    """
+    if tensor.ndim != 4 or int(tensor.shape[2]) != int(blk_kv):
+        return tensor.contiguous()
+
+    head_dim = int(tensor.shape[3])
+    page_size = int(tensor.shape[2])
+    packed_within_page = (
+        tensor.stride(3) == 1
+        and tensor.stride(2) == head_dim
+        and tensor.stride(1) == page_size * head_dim
+    )
+    alignment_bytes = 16
+    aligned_for_tma = (
+        tensor.data_ptr() % alignment_bytes == 0
+        and tensor.stride(0) * tensor.element_size() % alignment_bytes == 0
+    )
+    return tensor if packed_within_page and aligned_for_tma else tensor.contiguous()
+
+
 def _validate_cu_seqlens(
     cu_seqlens: torch.Tensor,
     *,
@@ -736,10 +762,21 @@ def sparse_atten_func(
     max_seqlen_q = int(max_seqlen_q)
     max_seqlen_k = int(max_seqlen_k)
 
+    k_input = (
+        k.contiguous()
+        if page_table is None
+        else _prepare_paged_hnd_input(k, blk_kv)
+    )
+    v_input = (
+        v.contiguous()
+        if page_table is None
+        else _prepare_paged_hnd_input(v, blk_kv)
+    )
+
     return _sparse_atten_csr_varlen_forward(
         q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
+        k_input,
+        v_input,
         k2q_row_ptr.contiguous(),
         k2q_q_indices.contiguous(),
         int(topK),
