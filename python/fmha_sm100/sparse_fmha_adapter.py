@@ -395,6 +395,15 @@ def sparse_fmha(
     softmax_scale = sm_scale if sm_scale is not None else q.shape[-1] ** -0.5
 
     # print(q.shape, k.shape)
+    # The combine step can write the caller's buffer directly, which avoids
+    # copying the whole result back once per layer.
+    write_in_place = (
+        out is not None
+        and out.dtype is torch.bfloat16
+        and out.device == q.device
+        and tuple(out.shape) == tuple(q.shape)
+        and out.is_contiguous()
+    )
     with torch.cuda.nvtx.range("fmha_sm100.sparse_run.launch"):
         result = sparse_atten_func(
             q, k, v,
@@ -411,9 +420,10 @@ def sparse_fmha(
             seqused_k=seqused_k,
             schedule=schedule,
             usable_SM_count=usable_SM_count,
+            out=out if write_in_place else None,
         )
 
-    if out is not None:
+    if out is not None and not write_in_place:
         out.copy_(result)
         return out, None
     return result, None

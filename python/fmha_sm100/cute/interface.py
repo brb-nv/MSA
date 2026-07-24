@@ -646,6 +646,7 @@ def sparse_atten_func(
     seqused_k: Optional[torch.Tensor] = None,
     schedule: Optional[SparseAttentionSchedule] = None,
     usable_SM_count: int = -1,
+    out: Optional[torch.Tensor] = None,
     qk_dtype: Optional[torch.dtype] = None,
     pv_dtype: Optional[torch.dtype] = None,
 ):
@@ -711,6 +712,11 @@ def sparse_atten_func(
         during the call.
     usable_SM_count : int, optional
         Maximum number of SMs used by the scheduler.  ``-1`` uses all SMs.
+    out : torch.Tensor, optional
+        Destination for the attention output: shape ``[total_q, Hq, 128]``,
+        BF16, contiguous, on ``q.device``.  The combine step writes it
+        directly, which saves the caller a full-size copy of the result.  A
+        new tensor is allocated when omitted.
     qk_dtype : torch.dtype, optional
         Compile-time MMA operand dtype for QK.  Defaults to Q storage dtype,
         except supported FP8 K/V cache staging modes.
@@ -721,8 +727,9 @@ def sparse_atten_func(
     Returns
     -------
     torch.Tensor or tuple[torch.Tensor, torch.Tensor]
-        Output shape ``[total_q, Hq, 128]`` with BF16 dtype.  Optional LSE
-        outputs have shape ``[total_q, Hq]`` and dtype float32.
+        Output shape ``[total_q, Hq, 128]`` with BF16 dtype, which is ``out``
+        itself when that was provided.  Optional LSE outputs have shape
+        ``[total_q, Hq]`` and dtype float32.
 
     Notes
     -----
@@ -799,6 +806,7 @@ def sparse_atten_func(
         int(max_seqlen_k),
         qk_dtype,
         pv_dtype,
+        out=out,
     )
 
 
@@ -1486,6 +1494,7 @@ def _sparse_atten_csr_varlen_forward(
     max_seqlen_k: int,
     qk_dtype: torch.dtype,
     pv_dtype: torch.dtype,
+    out: Optional[torch.Tensor] = None,
 ):
     total_q, head_q, dim = q.shape
     if head_q % head_kv != 0:
@@ -1515,7 +1524,21 @@ def _sparse_atten_csr_varlen_forward(
         if kernel_return_temperature_lse
         else None
     )
-    O_out = torch.empty(total_q, head_q, dim, dtype=torch.bfloat16, device=q.device)
+    if out is None:
+        O_out = torch.empty(total_q, head_q, dim, dtype=torch.bfloat16, device=q.device)
+    else:
+        expected_out_shape = (total_q, head_q, dim)
+        if tuple(out.shape) != expected_out_shape:
+            raise ValueError(
+                f"out must have shape {expected_out_shape}, got {tuple(out.shape)}"
+            )
+        if out.dtype is not torch.bfloat16:
+            raise ValueError(f"out must be BF16, got {out.dtype}")
+        if out.device != q.device:
+            raise ValueError(f"out must be on {q.device}, got {out.device}")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
+        O_out = out
     LSE_out = torch.empty(total_q, head_q, dtype=torch.float32, device=q.device)
     LSE_temperature_out = (
         torch.empty_like(LSE_out) if kernel_return_temperature_lse else None
