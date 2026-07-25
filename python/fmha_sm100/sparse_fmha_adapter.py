@@ -286,6 +286,15 @@ def _build_page_table(
     return page_table
 
 
+def _version_token(tensor: torch.Tensor):
+    """Version counter for `tensor`, or None if it does not track one.
+
+    Inference tensors have no version counter, so this is None on the serving
+    path and the caller falls back to identity checks alone.
+    """
+    return None if torch.is_inference(tensor) else tensor._version
+
+
 def _page_table_for_plan(
     plan_info: dict,
     kv_indices: torch.Tensor,
@@ -297,29 +306,41 @@ def _page_table_for_plan(
 
     Every sparse layer of a step runs the same plan over the same kv_indices
     buffer, so they all build a byte-identical table. Keep it on the plan and
-    rebuild only when an input is replaced or written in place; the step's
-    refresh of kv_indices bumps its version counter, which invalidates this.
+    reuse it while the inputs are recognisably the same ones.
+
+    Sameness is judged by holding a reference to the kv_segment_lens tensor and
+    comparing identity: the reference is what makes that sound, since a live
+    object's id cannot be recycled. A caller that rebuilds its plan per step, or
+    restages these lengths per step, therefore gets a fresh table automatically.
+    Version counters add a content check on top where they exist, which is
+    everywhere except inference tensors.
     """
-    signature = (
+    cached = plan_info.get("_page_table_cache")
+    if cached is not None:
+        lens, ptr, numel, versions, geometry, page_table = cached
+        if (
+            lens is kv_segment_lens
+            and ptr == kv_indices.data_ptr()
+            and numel == kv_indices.numel()
+            and geometry == (page_size, batch)
+            and versions
+            == (_version_token(kv_indices), _version_token(kv_segment_lens))
+        ):
+            if _PATCH_DEBUG:
+                _patch_debug_once(
+                    ("page_table.cache", "reused"),
+                    "page table reused from the plan instead of rebuilt for this layer",
+                )
+            return page_table
+    page_table = _build_page_table(kv_indices, kv_segment_lens, page_size, batch)
+    plan_info["_page_table_cache"] = (
+        kv_segment_lens,
         kv_indices.data_ptr(),
         kv_indices.numel(),
-        kv_indices._version,
-        kv_segment_lens.data_ptr(),
-        kv_segment_lens.numel(),
-        kv_segment_lens._version,
-        page_size,
-        batch,
+        (_version_token(kv_indices), _version_token(kv_segment_lens)),
+        (page_size, batch),
+        page_table,
     )
-    cached = plan_info.get("_page_table_cache")
-    if cached is not None and cached[0] == signature:
-        if _PATCH_DEBUG:
-            _patch_debug_once(
-                ("page_table.cache", "reused"),
-                "page table reused from the plan instead of rebuilt for this layer",
-            )
-        return cached[1]
-    page_table = _build_page_table(kv_indices, kv_segment_lens, page_size, batch)
-    plan_info["_page_table_cache"] = (signature, page_table)
     return page_table
 
 
