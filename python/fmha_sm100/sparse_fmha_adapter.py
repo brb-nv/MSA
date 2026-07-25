@@ -286,6 +286,43 @@ def _build_page_table(
     return page_table
 
 
+def _page_table_for_plan(
+    plan_info: dict,
+    kv_indices: torch.Tensor,
+    kv_segment_lens: torch.Tensor,
+    page_size: int,
+    batch: int,
+) -> torch.Tensor:
+    """Return this plan's page table, building it at most once per step.
+
+    Every sparse layer of a step runs the same plan over the same kv_indices
+    buffer, so they all build a byte-identical table. Keep it on the plan and
+    rebuild only when an input is replaced or written in place; the step's
+    refresh of kv_indices bumps its version counter, which invalidates this.
+    """
+    signature = (
+        kv_indices.data_ptr(),
+        kv_indices.numel(),
+        kv_indices._version,
+        kv_segment_lens.data_ptr(),
+        kv_segment_lens.numel(),
+        kv_segment_lens._version,
+        page_size,
+        batch,
+    )
+    cached = plan_info.get("_page_table_cache")
+    if cached is not None and cached[0] == signature:
+        if _PATCH_DEBUG:
+            _patch_debug_once(
+                ("page_table.cache", "reused"),
+                "page table reused from the plan instead of rebuilt for this layer",
+            )
+        return cached[1]
+    page_table = _build_page_table(kv_indices, kv_segment_lens, page_size, batch)
+    plan_info["_page_table_cache"] = (signature, page_table)
+    return page_table
+
+
 def sparse_fmha(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -391,8 +428,8 @@ def sparse_fmha(
 
         if kv_indices is not None:
             with torch.cuda.nvtx.range("fmha_sm100.sparse_run.page_table"):
-                page_table = _build_page_table(
-                    kv_indices, kv_segment_lens, page_size, batch,
+                page_table = _page_table_for_plan(
+                    plan_info, kv_indices, kv_segment_lens, page_size, batch,
                 )
 
     # build_k2q_csr(return_schedule=True) builds schedule using hardware SM count internally
